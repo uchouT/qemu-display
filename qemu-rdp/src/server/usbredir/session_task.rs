@@ -107,8 +107,7 @@ impl SessionTask {
                         }
                         Some(RedirEvent::DeviceText(text)) => {
                             self.bridge
-                                .handle_device_text(text, &mut self.responses)
-                                .await?;
+                                .handle_device_text(text, &mut self.responses)?;
                             Flow::Continue
                         }
                     }

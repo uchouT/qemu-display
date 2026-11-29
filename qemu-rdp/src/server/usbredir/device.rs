@@ -13,12 +13,20 @@ use ironrdp_usb::{
     TransferType as UsbTransferType, UsbSpeed,
 };
 use usbredir_proto::{
-    DeviceConnectInfo, EpInfoData, InterfaceInfoData, Speed, TransferType as UsbredirTransferType,
+    DeviceConnectInfo, Endpoint, EpInfoData, InterfaceInfoData, Speed,
+    TransferType as UsbredirTransferType,
 };
 
 /// Endpoint slots in a usbredir `ep_info` packet: OUT 0-15, then IN 0-15.
 const EP_INFO_SLOTS: usize = 32;
 const EP_INFO_IN_SLOT_BASE: usize = 16;
+
+/// An interrupt IN endpoint as the `ep_info` QEMU last received describes it.
+pub(super) struct InterruptInEndpoint {
+    pub(super) max_packet_size: u16,
+    /// The interface the endpoint belongs to.
+    pub(super) interface: u8,
+}
 
 pub(super) struct ActiveDevice {
     /// Kept verbatim: usbredir forwards descriptor bytes unchanged, so a quirky
@@ -127,6 +135,21 @@ impl ActiveDevice {
             .active_interfaces
             .iter()
             .find_map(|&(number, alt)| (number == interface).then_some(alt))
+    }
+
+    /// What QEMU was told about `endpoint`, if QEMU currently sees it as an
+    /// interrupt IN endpoint.
+    pub(super) fn interrupt_in_endpoint(&self, endpoint: Endpoint) -> Option<InterruptInEndpoint> {
+        if !endpoint.is_input() {
+            return None;
+        }
+
+        let slot = endpoint_slot(endpoint.raw());
+        let ep_info = &self.announced.ep_info;
+        (ep_info.ep_type[slot] == UsbredirTransferType::Interrupt).then(|| InterruptInEndpoint {
+            max_packet_size: ep_info.max_packet_size[slot],
+            interface: ep_info.interface[slot],
+        })
     }
 
     /// Cached descriptor bytes of a configuration, by `bConfigurationValue`.

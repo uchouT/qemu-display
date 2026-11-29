@@ -8,7 +8,9 @@ use std::task::{Context, Poll};
 use anyhow::Context as _;
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use ironrdp_server::{CompletionFut, PendingHandle, PendingRequest, UsbRequestCompletion};
+use usbredir_proto::Endpoint;
 
+use super::interrupt_in::InterruptInContext;
 use super::transfer::ResponseContext;
 
 /// RDPEUSB requests that have been submitted and have not ended yet.
@@ -17,19 +19,31 @@ use super::transfer::ResponseContext;
 /// it as a [`Purpose`] and is never interpreted here. Only the per-purpose
 /// index needed to reach a request while it is unfinished lives alongside the
 /// futures, and [`DataInFlight::completed`] is the only place that removes from
-/// one.
+/// one. Every index follows the same rule: submission inserts, cancellation
+/// touches nothing, completion removes.
 ///
-/// `pending_ctx` is such an index: usbredir matches responses to requests by
-/// ID, so a data packet's entry is what a `CancelDataPacket` naming that ID
-/// looks up. Submission inserts, cancellation touches nothing, completion
-/// removes.
+/// - `pending_ctx`: usbredir matches responses to requests by ID, so a data
+///   packet's entry is what a `CancelDataPacket` naming that ID looks up.
+/// - `interrupt_in`: an interrupt receiving stream has no guest packet ID, so
+///   its requests are reached by endpoint, which is what stopping a stream
+///   names.
 ///
 /// Dropping the collection abandons every outstanding request: each wrapped
 /// [`CompletionFut`] requests cancellation while the device channel is open.
 pub(super) struct DataInFlight {
     futures: FuturesUnordered<DataArrivedFut>,
     pending_ctx: HashMap<u64, PendingContext>,
+    interrupt_in: HashMap<Endpoint, HashMap<RequestToken, PendingHandle>>,
+    next_token: u64,
 }
+
+/// Identifies one request within [`DataInFlight`].
+///
+/// Unrelated to any usbredir packet ID: it exists from submission on, for
+/// every request, so a completion can find its own index entry. The facade's
+/// [`PendingHandle`] cannot serve as that key, as it exposes no identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct RequestToken(u64);
 
 /// Carries a request's purpose alongside its completion future.
 ///
@@ -39,6 +53,7 @@ pub(super) struct DataInFlight {
 /// it impossible to pair a completion with another request's purpose.
 struct DataArrivedFut {
     inner: CompletionFut,
+    token: RequestToken,
     /// Taken when the request ends, so the future yields at most once.
     purpose: Option<Purpose>,
 }
@@ -58,6 +73,8 @@ struct PendingContext {
 pub(super) enum Purpose {
     /// A usbredir data packet whose ID still owes QEMU a response.
     Data(ResponseContext),
+    /// One poll of an interrupt receiving stream.
+    InterruptIn(InterruptInContext),
 }
 
 /// A request that ended, with everything needed to dispatch it.
@@ -67,7 +84,7 @@ pub(super) struct Completed {
 }
 
 impl Future for DataArrivedFut {
-    type Output = (Purpose, anyhow::Result<UsbRequestCompletion>);
+    type Output = (RequestToken, Purpose, anyhow::Result<UsbRequestCompletion>);
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // `CompletionFut` is `Unpin`, so the inner future needs no projection.
@@ -79,7 +96,11 @@ impl Future for DataArrivedFut {
                 .purpose
                 .take()
                 .expect("usbredir request future polled after completion");
-            (purpose, result.context("await usb request completion"))
+            (
+                this.token,
+                purpose,
+                result.context("await usb request completion"),
+            )
         })
     }
 }
@@ -89,6 +110,8 @@ impl DataInFlight {
         Self {
             futures: FuturesUnordered::new(),
             pending_ctx: HashMap::new(),
+            interrupt_in: HashMap::new(),
+            next_token: 0,
         }
     }
 
@@ -100,6 +123,8 @@ impl DataInFlight {
     /// is a peer protocol violation, and overwriting the entry would silently
     /// drop the response the first one is owed.
     pub(super) fn push(&mut self, pending: PendingRequest, purpose: Purpose) -> anyhow::Result<()> {
+        let token = RequestToken(self.next_token);
+
         match &purpose {
             Purpose::Data(ctx) => {
                 let usbredir_id = ctx.usbredir_id;
@@ -112,10 +137,18 @@ impl DataInFlight {
                 self.pending_ctx
                     .insert(usbredir_id, PendingContext { handle });
             }
+            Purpose::InterruptIn(ctx) => {
+                self.interrupt_in
+                    .entry(ctx.endpoint)
+                    .or_default()
+                    .insert(token, pending.pending_handle());
+            }
         }
 
+        self.next_token += 1;
         self.futures.push(DataArrivedFut {
             inner: pending.wait(),
+            token,
             purpose: Some(purpose),
         });
         Ok(())
@@ -139,12 +172,30 @@ impl DataInFlight {
         tracing::trace!(usbredir_id, "Requested RDPEUSB transfer cancellation");
     }
 
+    /// Requests cancellation of every interrupt receiving request on
+    /// `endpoint`.
+    ///
+    /// As with [`Self::cancel`], the requests stay in flight until their
+    /// completions arrive.
+    pub(super) fn cancel_interrupt_in(&self, endpoint: Endpoint) {
+        let Some(requests) = self.interrupt_in.get(&endpoint) else {
+            return;
+        };
+
+        requests.values().for_each(PendingHandle::cancel);
+        tracing::trace!(
+            ?endpoint,
+            count = requests.len(),
+            "Requested RDPEUSB interrupt transfer cancellation"
+        );
+    }
+
     /// Waits for the next request to end and releases its pending state.
     pub(super) async fn completed(&mut self) -> anyhow::Result<Completed> {
         loop {
             let arrived = self.futures.next().await;
             match arrived {
-                Some((purpose, result)) => return self.release(purpose, result),
+                Some((token, purpose, result)) => return self.release(token, purpose, result),
                 // An empty `FuturesUnordered` resolves immediately. Hold the
                 // branch instead of spinning the session loop.
                 None => std::future::pending::<()>().await,
@@ -159,6 +210,7 @@ impl DataInFlight {
     /// for.
     fn release(
         &mut self,
+        token: RequestToken,
         purpose: Purpose,
         result: anyhow::Result<UsbRequestCompletion>,
     ) -> anyhow::Result<Completed> {
@@ -170,6 +222,24 @@ impl DataInFlight {
                         "usbredir data packet {usbredir_id} completed without a pending context"
                     )
                 })?;
+            }
+            Purpose::InterruptIn(ctx) => {
+                let endpoint = ctx.endpoint;
+                let requests = self.interrupt_in.get_mut(&endpoint);
+                requests
+                    .and_then(|requests| requests.remove(&token))
+                    .with_context(|| {
+                        format!(
+                            "interrupt transfer on {endpoint:?} completed without a pending entry"
+                        )
+                    })?;
+                if self
+                    .interrupt_in
+                    .get(&endpoint)
+                    .is_some_and(HashMap::is_empty)
+                {
+                    self.interrupt_in.remove(&endpoint);
+                }
             }
         }
 

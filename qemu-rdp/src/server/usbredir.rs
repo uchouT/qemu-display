@@ -10,6 +10,7 @@ use tokio::sync::{
 mod bridge;
 mod data_inflight;
 mod device;
+mod interrupt_in;
 mod session_task;
 mod transfer;
 
