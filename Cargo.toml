@@ -16,7 +16,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.89"
 license = "MIT"
 repository = "https://gitlab.com/marcandre.lureau/qemu-display"
 

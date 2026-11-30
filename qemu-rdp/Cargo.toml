@@ -6,7 +6,7 @@ authors = [
     "Marc-André Lureau <marcandre.lureau@redhat.com>",
 ]
 edition = "2021"
-rust-version = { workspace = true }
+rust-version = "1.94"
 
 description = "org.qemu.Display1 RDP server"
 repository = { workspace = true }
