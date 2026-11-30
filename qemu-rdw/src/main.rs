@@ -39,19 +39,13 @@ async fn display_from_opt(opt: Rc<RefCell<AppOptions>>) -> Option<Display<'stati
     } else {
         zbus::connection::Builder::session()
     };
-    let conn = match builder.unwrap().internal_executor(false).build().await {
+    let conn = match builder.build().await {
         Ok(conn) => conn,
         Err(err) => {
             eprintln!("Failed to connect to DBus: {err}");
             return None;
         }
     };
-    let conn_clone = conn.clone();
-    MainContext::default().spawn_local(async move {
-        loop {
-            conn_clone.executor().tick().await;
-        }
-    });
 
     if opt.borrow().list {
         let list = Display::list_by_name(&conn).await.unwrap();
@@ -162,7 +156,7 @@ impl App {
             app_opt.vm_name = opt
                 .lookup_value(glib::OPTION_REMAINING, None)
                 .and_then(|args| args.child_value(0).get::<String>());
-            return ControlFlow::Continue(());
+            ControlFlow::Continue(())
         });
 
         let app = App {
@@ -247,7 +241,7 @@ impl App {
                         let mut line = String::new();
                         std::thread::spawn(move || loop {
                             if reader.read_line(&mut line).unwrap() > 0 {
-                                println!("{}", &line);
+                                println!("{}", line);
                             }
                         });
                     }
