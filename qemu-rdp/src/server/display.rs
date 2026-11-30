@@ -54,9 +54,13 @@ impl DisplayHandler {
         let desktop_size = DesktopSize { width, height };
         let listener = Listener::new(sender, desktop_size);
         self.console.unregister_listener();
-        self.console.register_listener(listener.clone()).await?;
-        #[cfg(any(windows, unix))]
-        self.console.set_map_listener(listener.clone()).await?;
+        self.console
+            .listener(listener.clone())
+            .await?
+            .serve_map(listener.clone())
+            .await?
+            .register()
+            .await?;
 
         let console = self.console.clone();
         Ok(DisplayUpdates { receiver, console })
