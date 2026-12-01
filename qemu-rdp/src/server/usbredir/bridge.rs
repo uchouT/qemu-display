@@ -9,6 +9,7 @@ use usbredir_proto::{Caps, Packet, RequestKind, RequestPacket, Status};
 
 use super::data_inflight::{Completed, DataInFlight, Purpose};
 use super::device::ActiveDevice;
+use super::interrupt_in::InterruptIn;
 use super::transfer;
 
 /// Stateful boundary between usbredir packets and IronRDP device I/O.
@@ -22,6 +23,7 @@ use super::transfer;
 pub(super) struct Bridge {
     usb: UsbDeviceHandle,
     inflight: DataInFlight,
+    interrupt_in: InterruptIn,
     /// The device as RDPEUSB announced it, before any usbredir negotiation.
     announce: UsbDeviceAnnounce,
     state: State,
@@ -47,6 +49,7 @@ impl Bridge {
         Self {
             usb: usb_handle,
             inflight: DataInFlight::new(),
+            interrupt_in: InterruptIn::new(),
             announce,
             state: State::AwaitingPeerHello,
         }
@@ -96,13 +99,23 @@ impl Bridge {
         completed: Completed,
         out: &mut Vec<Packet>,
     ) -> anyhow::Result<()> {
-        let State::Active(device) = &mut self.state else {
+        let Self {
+            usb,
+            inflight,
+            interrupt_in,
+            state,
+            ..
+        } = self;
+        let State::Active(device) = state else {
             anyhow::bail!("received a usb completion before peer Hello");
         };
 
         let Completed { purpose, result } = completed;
         match purpose {
             Purpose::Data(ctx) => transfer::complete(device, ctx, result, out),
+            Purpose::InterruptIn(ctx) => {
+                interrupt_in.complete(usb, inflight, ctx, result, out).await
+            }
         }
     }
 
@@ -133,7 +146,7 @@ impl Bridge {
     /// usbredir has nowhere to put it: the device description QEMU shows comes
     /// from the descriptors. Nothing queries device text yet, so an arriving
     /// one is unsolicited.
-    pub(super) async fn handle_device_text(
+    pub(super) fn handle_device_text(
         &mut self,
         text: DeviceText,
         _out: &mut Vec<Packet>,
@@ -188,6 +201,7 @@ impl Bridge {
         let Self {
             usb,
             inflight,
+            interrupt_in,
             state,
             ..
         } = self;
@@ -219,6 +233,7 @@ impl Bridge {
                 device.configuration(),
             )),
             RequestKind::SetConfiguration { configuration } => {
+                interrupt_in.stop_all(inflight, false, out);
                 set_configuration(usb, device, id, configuration, out).await?;
             }
             RequestKind::GetAltSetting { interface } => match device.alt_setting(interface) {
@@ -231,23 +246,26 @@ impl Bridge {
                 None => out.push(Packet::alt_setting_status(id, Status::Inval, interface, 0)),
             },
             RequestKind::SetAltSetting { interface, alt } => {
+                interrupt_in.stop_interface(inflight, interface);
                 set_alt_setting(usb, device, id, interface, alt, out).await?;
             }
             RequestKind::CancelDataPacket => inflight.cancel(id),
-
-            RequestKind::Reset => reset_device(usb, id).await?,
+            RequestKind::Reset => {
+                interrupt_in.stop_all(inflight, true, out);
+                reset_device(usb, id).await?;
+            }
 
             RequestKind::StartIsoStream { endpoint, .. }
             | RequestKind::StopIsoStream { endpoint } => {
                 out.push(Packet::iso_stream_status(id, Status::Inval, endpoint));
             }
-            RequestKind::StartInterruptReceiving { endpoint }
-            | RequestKind::StopInterruptReceiving { endpoint } => {
-                out.push(Packet::interrupt_receiving_status(
-                    id,
-                    Status::Inval,
-                    endpoint,
-                ));
+            RequestKind::StartInterruptReceiving { endpoint } => {
+                interrupt_in
+                    .start(usb, device, inflight, id, endpoint, out)
+                    .await?;
+            }
+            RequestKind::StopInterruptReceiving { endpoint } => {
+                interrupt_in.stop(inflight, id, endpoint, out);
             }
             RequestKind::AllocBulkStreams {
                 endpoints,
