@@ -102,25 +102,54 @@ impl Console {
         Ok(self.proxy.height().await?)
     }
 
+    /// Prepare a listener connection and serve the base listener interface.
+    ///
+    /// Nothing is shared with QEMU until [`ConsoleListenerSetup::register`] is
+    /// called, so extra interfaces may be served in between without racing
+    /// against QEMU's first calls.
+    ///
+    /// The connection itself is only built by
+    /// [`ConsoleListenerSetup::register`]: with the socket not yet handed to
+    /// QEMU, authentication would wait for a reply that never comes.
     #[tracing::instrument(skip(self, handler))]
-    pub async fn register_listener<H: ConsoleListenerHandler>(&self, handler: H) -> Result<()> {
-        let (p0, p1) = UnixStream::pair()?;
-        let p0 = util::prepare_uds_pass(
-            #[cfg(windows)]
-            self.peer_pid,
-            &p0,
-        )?;
-        self.proxy.register_listener(p0).await?;
-        let conn = zbus::connection::Builder::unix_stream(p1)
+    pub async fn listener<H: ConsoleListenerHandler>(
+        &self,
+        handler: H,
+    ) -> Result<ConsoleListenerSetup> {
+        let (fd, stream) = UnixStream::pair()?;
+        let builder = zbus::connection::Builder::unix_stream(stream)
             .p2p()
-            .serve_at("/org/qemu/Display1/Listener", ConsoleListener::new(handler));
+            .serve_at(LISTENER_PATH, ConsoleListener::new(handler));
         #[cfg(windows)]
-        let conn = conn.auth_mechanism(zbus::conn::AuthMechanism::Anonymous);
-        let conn = conn.build().await?;
-        *self.listener.write().unwrap() = Some(conn);
-        Ok(())
+        let builder = builder.auth_mechanism(zbus::conn::AuthMechanism::Anonymous);
+        Ok(ConsoleListenerSetup {
+            console: self.clone(),
+            builder,
+            fd,
+        })
     }
 
+    /// Registers the base listener interface and hands the listener socket to
+    /// QEMU.
+    ///
+    /// Prefer [`Console::listener`] when extra interfaces must be served too:
+    /// QEMU calls `ScanoutMap` as soon as it learns about the listener, and
+    /// stops sharing memory with it if that call fails. An interface added
+    /// afterwards with [`Console::set_map_listener`] may miss that call, after
+    /// which every frame is copied.
+    #[tracing::instrument(skip(self, handler))]
+    pub async fn register_listener<H: ConsoleListenerHandler>(&self, handler: H) -> Result<()> {
+        self.listener(handler).await?.register().await
+    }
+
+    /// Serves the `ScanoutMap` interface on an already registered listener.
+    ///
+    /// QEMU may have called `ScanoutMap` before this point, and it does not
+    /// retry a failed call: shared memory stays disabled for the session.
+    /// [`Console::listener`] avoids the race by serving the interface before
+    /// [`ConsoleListenerSetup::register`].
+    ///
+    /// Returns whether the interface was added, i.e. was not served before.
     #[tracing::instrument(skip(self, handler))]
     pub async fn set_map_listener<H: ConsoleListenerMapHandler>(&self, handler: H) -> Result<bool> {
         let listener = self.listener.write().unwrap().take();
@@ -142,6 +171,12 @@ impl Console {
         }
     }
 
+    /// Serves the D3D11 scanout interface on an already registered listener.
+    ///
+    /// Same ordering caveat as [`Console::set_map_listener`]; prefer
+    /// [`ConsoleListenerSetup::serve_d3d11`].
+    ///
+    /// Returns whether the interface was added, i.e. was not served before.
     #[cfg(windows)]
     pub async fn set_d3d11_listener<H: ConsoleListenerD3d11Handler>(
         &self,
@@ -163,6 +198,12 @@ impl Console {
         Err(crate::Error::Failed("Must call register first!".into()))
     }
 
+    /// Serves the dmabuf scanout interface on an already registered listener.
+    ///
+    /// Same ordering caveat as [`Console::set_map_listener`]; prefer
+    /// [`ConsoleListenerSetup::serve_scanout_dmabuf2`].
+    ///
+    /// Returns whether the interface was added, i.e. was not served before.
     #[cfg(unix)]
     pub async fn set_scanout_dmabuf2_listener<H: ConsoleListenerScanoutDmabuf2Handler>(
         &self,
@@ -184,7 +225,89 @@ impl Console {
         Err(crate::Error::Failed("Must call register first!".into()))
     }
 
+    /// Drops the listener connection and ends the current session.
     pub fn unregister_listener(&self) {
         *self.listener.write().unwrap() = None;
+    }
+}
+
+const LISTENER_PATH: &str = "/org/qemu/Display1/Listener";
+
+/// A listener connection that is not yet shared with QEMU.
+///
+/// Serve the interfaces QEMU may call, then hand the connection over with
+/// [`ConsoleListenerSetup::register`]. The interfaces are part of the
+/// connection builder, so they are installed before zbus starts reading from
+/// the socket.
+#[must_use = "the listener is not shared with QEMU until registered"]
+pub struct ConsoleListenerSetup {
+    console: Console,
+    builder: zbus::connection::Builder<'static>,
+    fd: UnixStream,
+}
+
+impl ConsoleListenerSetup {
+    /// Serve the `ScanoutMap` interface, for shared-memory scanouts.
+    pub async fn serve_map<H: ConsoleListenerMapHandler>(self, handler: H) -> Result<Self> {
+        let ConsoleListenerSetup {
+            console,
+            builder,
+            fd,
+        } = self;
+        Ok(ConsoleListenerSetup {
+            console,
+            builder: builder.serve_at(LISTENER_PATH, ConsoleListenerMap::new(handler)),
+            fd,
+        })
+    }
+
+    /// Serve the D3D11 scanout interface.
+    #[cfg(windows)]
+    pub async fn serve_d3d11<H: ConsoleListenerD3d11Handler>(self, handler: H) -> Result<Self> {
+        let ConsoleListenerSetup {
+            console,
+            builder,
+            fd,
+        } = self;
+        Ok(ConsoleListenerSetup {
+            console,
+            builder: builder.serve_at(LISTENER_PATH, ConsoleListenerD3d11::new(handler)),
+            fd,
+        })
+    }
+
+    /// Serve the dmabuf scanout interface.
+    #[cfg(unix)]
+    pub async fn serve_scanout_dmabuf2<H: ConsoleListenerScanoutDmabuf2Handler>(
+        self,
+        handler: H,
+    ) -> Result<Self> {
+        let ConsoleListenerSetup {
+            console,
+            builder,
+            fd,
+        } = self;
+        Ok(ConsoleListenerSetup {
+            console,
+            builder: builder.serve_at(LISTENER_PATH, ConsoleListenerScanoutDmabuf2::new(handler)),
+            fd,
+        })
+    }
+
+    /// Hand the listener socket to QEMU and build the connection.
+    ///
+    /// The socket must be passed first: QEMU only replies to authentication
+    /// once it knows the listener.
+    #[tracing::instrument(skip(self))]
+    pub async fn register(self) -> Result<()> {
+        let fd = util::prepare_uds_pass(
+            #[cfg(windows)]
+            self.console.peer_pid,
+            &self.fd,
+        )?;
+        self.console.proxy.register_listener(fd).await?;
+        let conn = self.builder.build().await?;
+        *self.console.listener.write().unwrap() = Some(conn);
+        Ok(())
     }
 }
